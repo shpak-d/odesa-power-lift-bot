@@ -24,15 +24,15 @@ def now():
 
 
 @pytest.fixture(autouse=True)
-def notification_wall_clock(now, monkeypatch):
-    # The outbox also checks wall time after sends. Historical fixtures must not
-    # expire simply because pytest runs later in the day or on another date.
+def wall_clock(now, monkeypatch):
+    # Keep command dates and outbox expiry independent of the date pytest runs.
     class FixedDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
             return now.astimezone(tz) if tz else now.replace(tzinfo=None)
 
     monkeypatch.setattr("notifications.datetime", FixedDateTime)
+    monkeypatch.setattr("bot.datetime", FixedDateTime)
 
 
 @pytest.fixture

@@ -17,7 +17,7 @@ from telegram_ui import navigation_keyboard
 
 HELP = (
     "Бот стежить за опублікованими графіками двох ліній живлення.\n\n"
-    "/menu — показати кнопки керування\n"
+    "/menu — нове меню внизу чату\n"
     "/today — графік на сьогодні\n"
     "/tomorrow — графік на завтра\n"
     "/lift — прогноз простою ліфта на сьогодні й завтра\n"
@@ -54,15 +54,15 @@ def create_router(config: Config, db: Database, panel: MessagePanel | None = Non
     router.callback_query.outer_middleware(AllowedChatsMiddleware(config.allowed_chat_ids))
     keyboard = navigation_keyboard()
 
-    async def respond(message: Message, text: str, *, force: bool = False) -> None:
+    async def respond(message: Message, text: str, *, new_menu: bool = False) -> None:
         nonlocal panel
         if panel is None:
             panel = MessagePanel(db, message.bot)
-        await panel.send_message(message.chat.id, text, reply_markup=keyboard, force=force)
+        await panel.send_message(message.chat.id, text, reply_markup=keyboard, new_menu=new_menu)
 
     @router.message(Command("start"))
     async def start(message: Message) -> None:
-        await respond(message, "Моніторинг налаштовано.\n\n" + HELP, force=True)
+        await respond(message, "Моніторинг налаштовано.\n\n" + HELP, new_menu=True)
 
     @router.message(Command("menu"))
     async def menu(message: Message) -> None:
@@ -71,7 +71,7 @@ def create_router(config: Config, db: Database, panel: MessagePanel | None = Non
             "Оберіть дію кнопками нижче.\n\n"
             "«Перевірити бота» — швидка перевірка відповіді.\n"
             "«Стан моніторингу» — актуальність графіків і стан доставки.",
-            force=True,
+            new_menu=True,
         )
 
     @router.message(Command("ping"))

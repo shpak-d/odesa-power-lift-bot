@@ -1,5 +1,4 @@
 import asyncio
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -15,7 +14,11 @@ from aiogram.exceptions import (
 )
 from aiogram.methods import GetMe, GetUpdates, GetWebhookInfo, SendMessage, SetMyCommands
 from aiogram.types import BotCommand, BotFullInfo
+from container_smoke import fetch as smoke_fetch
+from container_smoke import request as smoke_request
 
+from database import Database
+from healthcheck import healthy
 from main import run, telegram_loop
 from telegram_client import GuardedBot, TelegramCooldown
 
@@ -261,7 +264,7 @@ async def test_startup_backoff_does_not_block_monitor_or_shutdown(config, monkey
     monkeypatch.setattr(Bot, "__call__", AsyncMock(side_effect=TelegramNetworkError(
         method=GetMe(), message="Unavailable",
     )))
-    task = asyncio.create_task(run(replace(config, app_mode="telegram")))
+    task = asyncio.create_task(run(config))
     try:
         await asyncio.wait_for(monitor_running.wait(), timeout=3)
         assert not task.done()
@@ -287,9 +290,39 @@ async def test_startup_routes_morning_alerts_separately_from_menu(config, now, m
     monkeypatch.setattr("main.telegram_loop", telegram_loop)
     monkeypatch.setattr(Bot, "send_message", send)
     monkeypatch.setattr(Bot, "edit_message_text", edit)
-    await asyncio.wait_for(run(replace(config, app_mode="telegram")), timeout=3)
+    await asyncio.wait_for(run(config), timeout=3)
     assert send.await_count == 2
     assert "Електроенергія" in send.await_args_list[1].kwargs["text"]
     assert send.await_args_list[1].kwargs["disable_notification"] is False
     edit.assert_awaited_once()
     assert edit.await_args.kwargs["message_id"] == 99
+
+
+async def test_offline_container_smoke_lifecycle_and_restart(config, monkeypatch):
+    polled = asyncio.Event()
+
+    async def request(bot, method, request_timeout=None):
+        if isinstance(method, GetUpdates):
+            polled.set()
+        return await smoke_request(bot, method, request_timeout)
+
+    monkeypatch.setattr("main.HttpScheduleProvider.fetch", smoke_fetch)
+    monkeypatch.setattr(Bot, "__call__", request)
+    for phase in ("startup", "restart"):
+        polled.clear()
+        task = asyncio.create_task(run(config))
+        try:
+            await asyncio.wait_for(polled.wait(), timeout=3)
+            assert healthy(config.database_path)
+            with_db = Database(config.database_path)
+            try:
+                if phase == "startup":
+                    with_db.set_meta("migration_smoke", "persisted")
+                else:
+                    assert with_db.get_meta("migration_smoke") == "persisted"
+            finally:
+                with_db.close()
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2)

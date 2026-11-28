@@ -18,19 +18,59 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
       - run: pytest -q
-      - run: cp .env.example .env && docker compose --profile telegram config --quiet
+      - name: Validate the single service and existing volume configuration
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose config --format json > /tmp/compose.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          config = json.loads(Path('/tmp/compose.json').read_text())
+          assert config['name'] == 'odesa-power-lift'
+          assert set(config['services']) == {'telegram'}
+          service = config['services']['telegram']
+          assert service['container_name'] == 'odesa-power-lift-telegram'
+          assert service['restart'] == 'unless-stopped'
+          assert not service.get('profiles')
+          assert not service.get('ports')
+          assert not service.get('expose')
+          assert service['environment']['DATABASE_PATH'] == '/app/data/bot.sqlite3'
+          assert service['volumes'][0]['source'] == 'telegram_data'
+          assert service['volumes'][0]['target'] == '/app/data'
+          assert config['volumes']['telegram_data']['external'] is True
+          assert config['volumes']['telegram_data']['name'] == 'odesa-power-lift_telegram_data'
+          PY
+          TELEGRAM_DATA_VOLUME=custom-existing-volume docker compose config --format json > /tmp/compose.json
+          python -c "import json; c=json.load(open('/tmp/compose.json')); assert c['volumes']['telegram_data']['name'] == 'custom-existing-volume'"
       - run: docker build -t odesa-power-lift:test .
       - name: Check SQLite volume and healthcheck inside the image
         run: |
-          docker run --rm --read-only --tmpfs /tmp -v smoke_data:/app/data odesa-power-lift:test python -c "from pathlib import Path; from datetime import datetime, UTC; from database import Database; from healthcheck import healthy; p=Path('/app/data/smoke.sqlite3'); d=Database(p); now=datetime.now(UTC); [d.set_meta(k, now.isoformat()) for k in ('heartbeat_monitor','heartbeat_scheduler','heartbeat_polling','heartbeat_web')]; assert healthy(p, now); assert healthy(p, now, mode='web'); d.close()"
-      - name: Start web mode without a Telegram token
+          docker run --rm --read-only --tmpfs /tmp -v smoke_data:/app/data odesa-power-lift:test python -c "from pathlib import Path; from datetime import datetime, UTC; from database import Database; from healthcheck import healthy; p=Path('/app/data/smoke.sqlite3'); d=Database(p); now=datetime.now(UTC); [d.set_meta(k, now.isoformat()) for k in ('heartbeat_monitor','heartbeat_scheduler','heartbeat_polling')]; assert healthy(p, now); d.close()"
+          docker image inspect odesa-power-lift:test | python -c "import json,sys; assert not json.load(sys.stdin)[0]['Config'].get('ExposedPorts')"
+      - name: Check startup, restart and health without external requests
         run: |
-          docker run -d --name web_smoke --read-only --tmpfs /tmp -v web_smoke_data:/app/data -e APP_MODE=web -e WEB_HOST=0.0.0.0 -e BOT_TOKEN= -p 127.0.0.1:18080:8080 odesa-power-lift:test
-          trap 'docker logs web_smoke; docker rm -f web_smoke' EXIT
-          for attempt in $(seq 1 30); do
-            if curl --fail --silent http://127.0.0.1:18080/ > /tmp/dashboard.html; then break; fi
-            sleep 1
+          docker run -d --name telegram_smoke --init --restart unless-stopped --read-only --tmpfs /tmp \
+            -v telegram_smoke_data:/app/data \
+            --mount type=bind,src="$PWD/tests/container_smoke.py",dst=/app/container_smoke.py,readonly \
+            -e BOT_TOKEN=123456:OFFLINE_SMOKE -e ALLOWED_CHAT_IDS=123 \
+            odesa-power-lift:test python container_smoke.py
+          trap 'docker logs telegram_smoke; docker rm -f telegram_smoke' EXIT
+          for phase in startup restart; do
+            if [ "$phase" = restart ]; then
+              docker exec telegram_smoke python -c "from database import Database; d=Database('/app/data/bot.sqlite3'); d.set_meta('migration_smoke', 'persisted'); d.close()"
+              docker restart telegram_smoke
+            fi
+            ready=false
+            for attempt in $(seq 1 45); do
+              if [ "$(docker inspect --format '{{.State.Health.Status}}' telegram_smoke)" = healthy ]; then
+                ready=true
+                break
+              fi
+              sleep 1
+            done
+            test "$ready" = true
+            docker exec telegram_smoke python healthcheck.py
           done
-          grep -q 'Світло й ліфт' /tmp/dashboard.html
-          curl --fail --silent http://127.0.0.1:18080/api/dashboard | python -c "import json,sys; d=json.load(sys.stdin); assert len(d['days']) == 2; assert d['timezone'] == 'Europe/Kyiv'"
-          curl --fail --silent http://127.0.0.1:18080/healthz
+          docker exec telegram_smoke python -c "from database import Database; d=Database('/app/data/bot.sqlite3'); assert d.get_meta('migration_smoke') == 'persisted'; d.close()"
+          test -z "$(docker port telegram_smoke)"

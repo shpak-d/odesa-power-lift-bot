@@ -1,4 +1,4 @@
-"""One persistent, editable navigation post per chat; alerts are sent separately."""
+"""Persist the current editable menu; explicit menu commands create a new post."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ class MessagePanel:
         self._locks: dict[int, asyncio.Lock] = {}
 
     async def send_message(
-        self, chat_id: int, text: str, *, force: bool = False, **kwargs: object,
+        self, chat_id: int, text: str, *, new_menu: bool = False, **kwargs: object,
     ) -> object:
         lock = self._locks.setdefault(chat_id, asyncio.Lock())
         async with lock:
@@ -35,9 +35,9 @@ class MessagePanel:
             key = f"telegram_panel:{self.bot.id}:{chat_id}"
             saved = self.db.get_meta(key)
             state = json.loads(saved) if saved else None
-            if state and state["digest"] == digest and not force:
+            if state and state["digest"] == digest and not new_menu:
                 return state["message_id"]  # No HTTP call for unchanged content.
-            if state:
+            if state and not new_menu:
                 try:
                     result = await self.bot.edit_message_text(
                         chat_id=chat_id, message_id=state["message_id"],

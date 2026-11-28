@@ -12,6 +12,8 @@ from conftest import batch
 
 from bot import create_router
 from main import GuardedBot
+from models import Event
+from notifications import NotificationDispatcher
 
 
 class LocalTelegramSession(BaseSession):
@@ -140,6 +142,45 @@ async def test_inline_buttons_edit_one_post_and_keep_access_control(
         if action == "lift":
             assert "24.11.2026" in session.sent[-1].text
             assert "25.11.2026" in session.sent[-1].text
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("command", ["/start", "/menu"])
+async def test_explicit_menus_move_to_bottom_and_old_buttons_edit_latest_menu(
+    config, db, now, command,
+):
+    session = LocalTelegramSession()
+    bot = Bot(config.bot_token, session=session)
+
+    def dispatcher():
+        result = Dispatcher()
+        result.include_router(create_router(config, db))
+        return result
+
+    current = dispatcher()
+    message = Message(message_id=10, date=now, chat=Chat(id=123, type="private"), text=command)
+    try:
+        await current.feed_update(bot, Update(update_id=1, message=message))
+        db.enqueue([Event("change:test", "change", 123, now, now.replace(hour=6), "Зміна")])
+        await NotificationDispatcher(db, bot).dispatch(now)
+        await current.feed_update(bot, Update(update_id=2, message=message))
+        assert [type(method) for method in session.sent] == [SendMessage] * 3
+        assert session.sent[1].text == "Зміна"
+        assert session.sent[1].disable_notification is False
+        # Recreate the router to ensure it uses the persisted menu identity.
+        current = dispatcher()
+        callback = CallbackQuery(
+            id="old-button", from_user=User(id=123, is_bot=False, first_name="Test"),
+            chat_instance="test-chat", message=message.model_copy(update={"message_id": 1}),
+            data="nav:help",
+        )
+        await current.feed_update(bot, Update(update_id=3, callback_query=callback))
+        assert [type(method) for method in session.sent[-2:]] == [
+            AnswerCallbackQuery, EditMessageText,
+        ]
+        assert session.sent[-1].message_id == 3
+        assert "Бот стежить" in session.sent[-1].text
     finally:
         await session.close()
 

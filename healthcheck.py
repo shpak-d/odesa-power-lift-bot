@@ -7,14 +7,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 
-def healthy(path: Path, now: datetime | None = None, *, mode: str = "telegram") -> bool:
+def healthy(path: Path, now: datetime | None = None) -> bool:
     now = now or datetime.now(UTC)
     try:
-        keys = (
-            ("heartbeat_monitor", "heartbeat_web")
-            if mode == "web"
-            else ("heartbeat_monitor", "heartbeat_scheduler", "heartbeat_polling")
-        )
+        keys = ("heartbeat_monitor", "heartbeat_scheduler", "heartbeat_polling")
         with closing(
             sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
         ) as conn:
@@ -32,8 +28,6 @@ def healthy(path: Path, now: datetime | None = None, *, mode: str = "telegram") 
 if __name__ == "__main__":
     raise SystemExit(
         0
-        if healthy(
-            Path(os.getenv("DATABASE_PATH", "data/bot.sqlite3")), mode=os.getenv("APP_MODE", "web")
-        )
+        if healthy(Path(os.getenv("DATABASE_PATH", "data/bot.sqlite3")))
         else 1
     )

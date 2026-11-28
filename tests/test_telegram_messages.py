@@ -12,7 +12,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.methods import EditMessageText
+from aiogram.methods import EditMessageText, SendMessage
 
 from database import Database
 from models import Event
@@ -58,6 +58,30 @@ async def test_message_identity_and_content_survive_database_restart(config, tra
         assert transport.edit_message_text.await_args.kwargs["message_id"] == 99
     finally:
         db.close()
+
+
+async def test_explicit_new_menu_always_sends_even_with_identical_content(db, transport):
+    panel = MessagePanel(db, transport)
+    await panel.send_message(123, "Меню", new_menu=True)
+    transport.send_message.return_value = SimpleNamespace(message_id=100)
+    await panel.send_message(123, "Меню", new_menu=True)
+    assert transport.send_message.await_count == 2
+    transport.edit_message_text.assert_not_awaited()
+    await panel.send_message(123, "Завтра")
+    assert transport.edit_message_text.await_args.kwargs["message_id"] == 100
+
+
+async def test_failed_new_menu_preserves_previous_menu_state(db, transport):
+    panel = MessagePanel(db, transport)
+    await panel.send_message(123, "Меню")
+    transport.send_message.side_effect = TelegramNetworkError(
+        method=SendMessage(chat_id=123, text="Меню"), message="Timeout",
+    )
+    with pytest.raises(TelegramNetworkError):
+        await panel.send_message(123, "Меню", new_menu=True)
+    await panel.send_message(123, "Завтра")
+    assert transport.send_message.await_count == 2  # No automatic retry of an ambiguous send.
+    assert transport.edit_message_text.await_args.kwargs["message_id"] == 99
 
 
 async def test_concurrent_commands_do_not_create_parallel_menu_posts(db, transport):
@@ -118,19 +142,20 @@ async def test_server_not_modified_updates_local_digest_without_sending(db, tran
 
 
 @pytest.mark.parametrize("error", ["message to edit not found", "message can't be edited"])
-async def test_explicit_menu_can_recreate_a_removed_post_with_unchanged_content(
+async def test_missing_or_uneditable_menu_is_replaced(
     db, transport, error,
 ):
     panel = MessagePanel(db, transport)
     await panel.send_message(123, "Меню")
     transport.edit_message_text.side_effect = TelegramBadRequest(
-        method=EditMessageText(chat_id=123, message_id=99, text="Меню"), message=error,
+        method=EditMessageText(chat_id=123, message_id=99, text="Завтра"), message=error,
     )
     transport.send_message.return_value = SimpleNamespace(message_id=100)
-    await panel.send_message(123, "Меню", force=True)
-    assert transport.send_message.await_count == 2
-    transport.edit_message_text.side_effect = None
     await panel.send_message(123, "Завтра")
+    assert transport.send_message.await_count == 2
+    transport.edit_message_text.assert_awaited_once()
+    transport.edit_message_text.side_effect = None
+    await panel.send_message(123, "Ліфт")
     assert transport.edit_message_text.await_args.kwargs["message_id"] == 100
 
 
