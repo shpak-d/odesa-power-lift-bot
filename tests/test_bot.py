@@ -6,8 +6,22 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramConflictError
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetUpdates, SendMessage
-from aiogram.types import CallbackQuery, Chat, Message, Update, User
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    DeleteMessage,
+    EditMessageText,
+    GetUpdates,
+    SendMessage,
+)
+from aiogram.types import (
+    CallbackQuery,
+    Chat,
+    InlineKeyboardMarkup,
+    Message,
+    ReplyKeyboardRemove,
+    Update,
+    User,
+)
 from conftest import batch
 
 from bot import create_router
@@ -25,17 +39,23 @@ class LocalTelegramSession(BaseSession):
         pass
 
     async def make_request(self, bot, method, timeout=None):  # noqa: ASYNC109 - aiogram interface
-        assert isinstance(method, (SendMessage, EditMessageText, AnswerCallbackQuery)), (
+        assert isinstance(method, (
+            SendMessage, EditMessageText, DeleteMessage, AnswerCallbackQuery,
+        )), (
             "Unexpected Telegram call in an offline test"
         )
         self.sent.append(method)
-        if isinstance(method, AnswerCallbackQuery):
+        if isinstance(method, (AnswerCallbackQuery, DeleteMessage)):
             return True
         return Message(
-            message_id=method.message_id if isinstance(method, EditMessageText) else len(self.sent),
+            message_id=(
+                method.message_id
+                if isinstance(method, EditMessageText)
+                else len(self.sent)
+            ),
             date=datetime.now(UTC),
             chat=Chat(id=method.chat_id, type="private"),
-            text=method.text,
+            text=getattr(method, "text", None),
         )
 
     async def stream_content(self, *args, **kwargs) -> AsyncGenerator[bytes, None]:
@@ -45,8 +65,8 @@ class LocalTelegramSession(BaseSession):
 @pytest.mark.parametrize(
     "command,count,expected",
     [
-        ("/start", 1, "Моніторинг налаштовано"),
-        ("/menu", 1, "Оберіть дію"),
+        ("/start", 3, "Моніторинг налаштовано"),
+        ("/menu", 3, "Оберіть дію"),
         ("/today", 1, "Електроенергія"),
         ("/tomorrow", 1, "Електроенергія"),
         ("/lift", 1, "Прогноз ліфта"),
@@ -92,10 +112,18 @@ async def test_commands_through_real_aiogram_dispatcher(
             assert not session.sent
             return
         assert len(session.sent) == count
-        assert expected in session.sent[0].text
-        assert config.bot_token not in session.sent[0].text
+        reply = next(method for method in reversed(session.sent) if isinstance(method, SendMessage))
+        assert expected in reply.text
+        assert config.bot_token not in reply.text
         for response in session.sent:
+            if isinstance(response, DeleteMessage):
+                continue
             keyboard = response.reply_markup
+            if isinstance(keyboard, ReplyKeyboardRemove):
+                assert keyboard.remove_keyboard is True
+                assert isinstance(response, SendMessage)
+                continue
+            assert isinstance(keyboard, InlineKeyboardMarkup)
             assert {button.text for row in keyboard.inline_keyboard for button in row} == {
                 "Сьогодні", "Завтра", "Ліфт", "Стан моніторингу", "Перевірити бота", "Допомога",
             }
@@ -122,7 +150,7 @@ async def test_inline_buttons_edit_one_post_and_keep_access_control(
         await dispatcher.feed_update(bot, Update(update_id=1, message=message))
         callback = CallbackQuery(
             id="test-button", from_user=User(id=chat_id, is_bot=False, first_name="Test"),
-            chat_instance="test-chat", message=message.model_copy(update={"message_id": 1}),
+            chat_instance="test-chat", message=message.model_copy(update={"message_id": 2}),
             data=f"nav:{action}",
         )
         await dispatcher.feed_update(bot, Update(update_id=2, callback_query=callback))
@@ -130,9 +158,10 @@ async def test_inline_buttons_edit_one_post_and_keep_access_control(
             assert not session.sent
             return
         assert [type(method) for method in session.sent] == [
-            SendMessage, AnswerCallbackQuery, EditMessageText,
+            SendMessage, SendMessage, DeleteMessage, AnswerCallbackQuery, EditMessageText,
         ]
-        assert session.sent[-1].message_id == 1
+        assert session.sent[2].message_id == 1  # Delete only the temporary cleanup message.
+        assert session.sent[-1].message_id == 2
         assert expected in session.sent[-1].text
         if action in {"today", "tomorrow", "lift"}:
             assert "Джерело:" not in session.sent[-1].text
@@ -165,21 +194,23 @@ async def test_explicit_menus_move_to_bottom_and_old_buttons_edit_latest_menu(
         db.enqueue([Event("change:test", "change", 123, now, now.replace(hour=6), "Зміна")])
         await NotificationDispatcher(db, bot).dispatch(now)
         await current.feed_update(bot, Update(update_id=2, message=message))
-        assert [type(method) for method in session.sent] == [SendMessage] * 3
-        assert session.sent[1].text == "Зміна"
-        assert session.sent[1].disable_notification is False
+        assert [type(method) for method in session.sent] == [
+            SendMessage, SendMessage, DeleteMessage, SendMessage, SendMessage,
+        ]
+        assert session.sent[3].text == "Зміна"
+        assert session.sent[3].disable_notification is False
         # Recreate the router to ensure it uses the persisted menu identity.
         current = dispatcher()
         callback = CallbackQuery(
             id="old-button", from_user=User(id=123, is_bot=False, first_name="Test"),
-            chat_instance="test-chat", message=message.model_copy(update={"message_id": 1}),
+            chat_instance="test-chat", message=message.model_copy(update={"message_id": 2}),
             data="nav:help",
         )
         await current.feed_update(bot, Update(update_id=3, callback_query=callback))
         assert [type(method) for method in session.sent[-2:]] == [
             AnswerCallbackQuery, EditMessageText,
         ]
-        assert session.sent[-1].message_id == 3
+        assert session.sent[-1].message_id == 5
         assert "Бот стежить" in session.sent[-1].text
     finally:
         await session.close()

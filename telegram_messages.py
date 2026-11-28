@@ -5,18 +5,37 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.types import ReplyKeyboardRemove
 
 from database import Database
 from telegram_ui import navigation_keyboard
+
+logger = logging.getLogger(__name__)
 
 
 class MessagePanel:
     def __init__(self, db: Database, bot: Bot):
         self.db, self.bot = db, bot
         self._locks: dict[int, asyncio.Lock] = {}
+
+    async def _remove_legacy_keyboard(self, chat_id: int) -> tuple[str, int | None]:
+        key = f"telegram_reply_keyboard_removed:{self.bot.id}:{chat_id}"
+        saved = self.db.get_meta(key)
+        if saved:
+            return key, json.loads(saved).get("message_id")
+        # A message carrying ReplyKeyboardRemove cannot later become an editable menu.
+        # Keep this one-time message silent and delete it once the inline menu is sent.
+        result = await self.bot.send_message(
+            chat_id=chat_id, text="Оновлюю кнопки меню…",
+            reply_markup=ReplyKeyboardRemove(selective=False),
+            disable_notification=True, request_timeout=20,
+        )
+        self.db.set_meta(key, json.dumps({"message_id": result.message_id}))
+        return key, result.message_id
 
     async def send_message(
         self, chat_id: int, text: str, *, new_menu: bool = False, **kwargs: object,
@@ -55,8 +74,27 @@ class MessagePanel:
                     self.db.set_meta(key, json.dumps({**state, "digest": digest}))
                     return result
             # No fallback on timeouts/429/5xx: the edit may already have succeeded.
+            cleanup = await self._remove_legacy_keyboard(chat_id) if new_menu else None
             result = await self.bot.send_message(
                 chat_id=chat_id, text=text, reply_markup=markup, **kwargs,
             )
             self.db.set_meta(key, json.dumps({"message_id": result.message_id, "digest": digest}))
+            if cleanup and cleanup[1] is not None:
+                try:
+                    await self.bot.delete_message(
+                        chat_id=chat_id, message_id=cleanup[1], request_timeout=20,
+                    )
+                except TelegramAPIError as exc:
+                    if isinstance(exc, TelegramBadRequest) and (
+                        "message to delete not found" in exc.message.lower()
+                    ):
+                        self.db.set_meta(cleanup[0], "{}")
+                    else:
+                        # The menu is already delivered. Retry only deletion on a later
+                        # explicit menu command, never the confirmed keyboard removal.
+                        logger.warning(
+                            "telegram_keyboard_cleanup_pending error=%s", type(exc).__name__,
+                        )
+                else:
+                    self.db.set_meta(cleanup[0], "{}")
             return result
