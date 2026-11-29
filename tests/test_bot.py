@@ -148,10 +148,23 @@ async def test_inline_buttons_edit_one_post_and_keep_access_control(
     message = Message(message_id=10, date=now, chat=Chat(id=chat_id, type="private"), text="/menu")
     try:
         await dispatcher.feed_update(bot, Update(update_id=1, message=message))
+        callback_data = f"nav:{action}"
+        if chat_id == 123:
+            menu = next(
+                method for method in session.sent
+                if isinstance(method, SendMessage)
+                and isinstance(method.reply_markup, InlineKeyboardMarkup)
+            )
+            # Use a button actually sent to Telegram, rather than a fabricated callback.
+            button = next(
+                button for row in menu.reply_markup.inline_keyboard for button in row
+                if button.callback_data == callback_data
+            )
+            callback_data = button.callback_data
         callback = CallbackQuery(
             id="test-button", from_user=User(id=chat_id, is_bot=False, first_name="Test"),
             chat_instance="test-chat", message=message.model_copy(update={"message_id": 2}),
-            data=f"nav:{action}",
+            data=callback_data,
         )
         await dispatcher.feed_update(bot, Update(update_id=2, callback_query=callback))
         if chat_id == 999:
@@ -171,6 +184,14 @@ async def test_inline_buttons_edit_one_post_and_keep_access_control(
         if action == "lift":
             assert "24.11.2026" in session.sent[-1].text
             assert "25.11.2026" in session.sent[-1].text
+        button_response = session.sent[-1].text
+        # The matching slash command must produce the same result in a fresh menu.
+        await dispatcher.feed_update(bot, Update(update_id=3, message=message))
+        await dispatcher.feed_update(bot, Update(
+            update_id=4, message=message.model_copy(update={"text": f"/{action}"}),
+        ))
+        assert isinstance(session.sent[-1], EditMessageText)
+        assert session.sent[-1].text == button_response
     finally:
         await session.close()
 
@@ -199,6 +220,7 @@ async def test_explicit_menus_move_to_bottom_and_old_buttons_edit_latest_menu(
         ]
         assert session.sent[3].text == "Зміна"
         assert session.sent[3].disable_notification is False
+        assert session.sent[3].reply_markup is None
         # Recreate the router to ensure it uses the persisted menu identity.
         current = dispatcher()
         callback = CallbackQuery(

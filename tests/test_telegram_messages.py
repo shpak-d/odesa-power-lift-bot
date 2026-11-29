@@ -318,6 +318,7 @@ async def test_outbox_sends_permanent_alerts_and_preserves_menu(db, transport, n
     for call in transport.send_message.await_args_list[1:]:
         assert call.kwargs["text"] == "Нагадування"
         assert call.kwargs["disable_notification"] is False
+        assert call.kwargs.get("reply_markup") is None
     # A later command still edits the menu, never a notification.
     await panel.send_message(123, "Завтра")
     transport.edit_message_text.assert_awaited_once()
