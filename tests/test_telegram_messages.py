@@ -74,6 +74,50 @@ async def test_explicit_new_menu_always_sends_even_with_identical_content(db, tr
     assert transport.edit_message_text.await_args.kwargs["message_id"] == 100
 
 
+async def test_new_command_message_bypasses_digest_without_keyboard_cleanup(db, transport):
+    panel = MessagePanel(db, transport)
+    await panel.send_message(123, "Сьогодні", new_message=True)
+    await panel.send_message(123, "Сьогодні", new_message=True)
+    assert transport.send_message.await_count == 2
+    transport.edit_message_text.assert_not_awaited()
+    transport.delete_message.assert_not_awaited()
+    assert all(
+        isinstance(call.kwargs["reply_markup"], InlineKeyboardMarkup)
+        for call in transport.send_message.await_args_list
+    )
+
+
+async def test_inline_edit_targets_old_post_even_if_latest_digest_matches(db, transport):
+    panel = MessagePanel(db, transport)
+    await panel.send_message(123, "Завтра", new_message=True)
+    previous = db.get_meta("telegram_panel:123456:123")
+    await panel.send_message(123, "Завтра", message_id=77)
+    transport.edit_message_text.assert_awaited_once()
+    assert transport.edit_message_text.await_args.kwargs["message_id"] == 77
+    transport.send_message.assert_awaited_once()
+    assert db.get_meta("telegram_panel:123456:123") == previous
+    # Editing the old post must not invalidate the cache for the current post.
+    await panel.send_message(123, "Завтра", message_id=99)
+    transport.edit_message_text.assert_awaited_once()
+
+
+async def test_inline_edit_without_saved_menu_never_creates_a_new_post(db, transport):
+    await MessagePanel(db, transport).send_message(123, "Сьогодні", message_id=77)
+    transport.edit_message_text.assert_awaited_once()
+    assert transport.edit_message_text.await_args.kwargs["message_id"] == 77
+    transport.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("error", ["message to edit not found", "message can't be edited"])
+async def test_missing_inline_target_never_sends_a_replacement(db, transport, error):
+    transport.edit_message_text.side_effect = TelegramBadRequest(
+        method=EditMessageText(chat_id=123, message_id=77, text="Завтра"), message=error,
+    )
+    with pytest.raises(TelegramBadRequest):
+        await MessagePanel(db, transport).send_message(123, "Завтра", message_id=77)
+    transport.send_message.assert_not_awaited()
+
+
 async def test_existing_menu_removes_legacy_keyboard_and_deletes_only_temporary_message(
     db, transport,
 ):

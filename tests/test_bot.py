@@ -1,3 +1,4 @@
+import json
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 
@@ -190,14 +191,14 @@ async def test_inline_buttons_edit_one_post_and_keep_access_control(
         await dispatcher.feed_update(bot, Update(
             update_id=4, message=message.model_copy(update={"text": f"/{action}"}),
         ))
-        assert isinstance(session.sent[-1], EditMessageText)
+        assert isinstance(session.sent[-1], SendMessage)
         assert session.sent[-1].text == button_response
     finally:
         await session.close()
 
 
 @pytest.mark.parametrize("command", ["/start", "/menu"])
-async def test_explicit_menus_move_to_bottom_and_old_buttons_edit_latest_menu(
+async def test_explicit_menus_move_to_bottom_and_old_buttons_edit_their_own_post(
     config, db, now, command,
 ):
     session = LocalTelegramSession()
@@ -221,7 +222,7 @@ async def test_explicit_menus_move_to_bottom_and_old_buttons_edit_latest_menu(
         assert session.sent[3].text == "Зміна"
         assert session.sent[3].disable_notification is False
         assert session.sent[3].reply_markup is None
-        # Recreate the router to ensure it uses the persisted menu identity.
+        # Recreating the router must not redirect an old button to the latest menu.
         current = dispatcher()
         callback = CallbackQuery(
             id="old-button", from_user=User(id=123, is_bot=False, first_name="Test"),
@@ -232,8 +233,33 @@ async def test_explicit_menus_move_to_bottom_and_old_buttons_edit_latest_menu(
         assert [type(method) for method in session.sent[-2:]] == [
             AnswerCallbackQuery, EditMessageText,
         ]
-        assert session.sent[-1].message_id == 5
+        assert session.sent[-1].message_id == 2
         assert "Бот стежить" in session.sent[-1].text
+        assert json.loads(db.get_meta(f"telegram_panel:{bot.id}:123"))["message_id"] == 5
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("command", [
+    "/start", "/menu", "/today", "/tomorrow", "/lift", "/status", "/ping", "/help",
+])
+async def test_repeated_commands_always_send_new_messages(config, db, now, command):
+    session = LocalTelegramSession()
+    bot = Bot(config.bot_token, session=session)
+    dispatcher = Dispatcher()
+    dispatcher.include_router(create_router(config, db))
+    message = Message(message_id=10, date=now, chat=Chat(id=123, type="private"), text="/menu")
+    try:
+        await dispatcher.feed_update(bot, Update(update_id=1, message=message))
+        initial_requests = len(session.sent)
+        for update_id in (2, 3):
+            await dispatcher.feed_update(bot, Update(
+                update_id=update_id, message=message.model_copy(update={"text": command}),
+            ))
+        replies = session.sent[initial_requests:]
+        assert [type(method) for method in replies] == [SendMessage, SendMessage]
+        assert replies[0].text == replies[1].text
+        assert all(isinstance(method.reply_markup, InlineKeyboardMarkup) for method in replies)
     finally:
         await session.close()
 

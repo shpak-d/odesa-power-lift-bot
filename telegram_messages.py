@@ -1,4 +1,4 @@
-"""Persist the current editable menu; explicit menu commands create a new post."""
+"""Persist the latest response and edit the specific post selected by an inline button."""
 
 from __future__ import annotations
 
@@ -38,7 +38,8 @@ class MessagePanel:
         return key, result.message_id
 
     async def send_message(
-        self, chat_id: int, text: str, *, new_menu: bool = False, **kwargs: object,
+        self, chat_id: int, text: str, *, new_menu: bool = False,
+        new_message: bool = False, message_id: int | None = None, **kwargs: object,
     ) -> object:
         lock = self._locks.setdefault(chat_id, asyncio.Lock())
         async with lock:
@@ -54,9 +55,15 @@ class MessagePanel:
             key = f"telegram_panel:{self.bot.id}:{chat_id}"
             saved = self.db.get_meta(key)
             state = json.loads(saved) if saved else None
-            if state and state["digest"] == digest and not new_menu:
+            is_current = state is not None and state["message_id"] == message_id
+            if message_id is not None and not is_current:
+                # A button on an older post must never be redirected to the latest menu,
+                # nor skipped because that newer post happens to show the same content.
+                state = {"message_id": message_id, "digest": None}
+            create_new = new_menu or new_message
+            if state and state["digest"] == digest and not create_new:
                 return state["message_id"]  # No HTTP call for unchanged content.
-            if state and not new_menu:
+            if state and not create_new:
                 try:
                     result = await self.bot.edit_message_text(
                         chat_id=chat_id, message_id=state["message_id"],
@@ -66,12 +73,15 @@ class MessagePanel:
                     error = exc.message.lower()
                     if "message is not modified" in error:
                         result = state["message_id"]
-                    elif "message to edit not found" in error or "message can't be edited" in error:
+                    elif message_id is None and (
+                        "message to edit not found" in error or "message can't be edited" in error
+                    ):
                         state = None  # A confirmed missing/uneditable post may be replaced.
                     else:
                         raise
                 if state:
-                    self.db.set_meta(key, json.dumps({**state, "digest": digest}))
+                    if message_id is None or is_current:
+                        self.db.set_meta(key, json.dumps({**state, "digest": digest}))
                     return result
             # No fallback on timeouts/429/5xx: the edit may already have succeeded.
             cleanup = await self._remove_legacy_keyboard(chat_id) if new_menu else None

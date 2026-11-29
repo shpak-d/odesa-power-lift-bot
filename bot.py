@@ -26,7 +26,8 @@ HELP = (
     "/help — допомога\n\n"
     "Зміни графіка, ранковий звіт і нагадування надходять окремими повідомленнями "
     "з оповіщенням і зберігаються в історії. "
-    "Кнопки перемикають вміст основного допису з меню. "
+    "Команди з меню Telegram надсилають нові повідомлення. "
+    "Кнопки під повідомленням змінюють саме це повідомлення. "
     "Доступ обмежено дозволеними Chat ID. Для отримання приватних повідомлень натисніть /start.\n\n"
     "Це прогноз, а не фактичний стан ліфта. Відсутність графіка не означає наявності світла."
 )
@@ -54,11 +55,16 @@ def create_router(config: Config, db: Database, panel: MessagePanel | None = Non
     router.callback_query.outer_middleware(AllowedChatsMiddleware(config.allowed_chat_ids))
     keyboard = navigation_keyboard()
 
-    async def respond(message: Message, text: str, *, new_menu: bool = False) -> None:
+    async def respond(
+        message: Message, text: str, *, new_menu: bool = False, edit: bool = False,
+    ) -> None:
         nonlocal panel
         if panel is None:
             panel = MessagePanel(db, message.bot)
-        await panel.send_message(message.chat.id, text, reply_markup=keyboard, new_menu=new_menu)
+        await panel.send_message(
+            message.chat.id, text, reply_markup=keyboard, new_menu=new_menu,
+            new_message=not edit, message_id=message.message_id if edit else None,
+        )
 
     @router.message(Command("start"))
     async def start(message: Message) -> None:
@@ -76,42 +82,43 @@ def create_router(config: Config, db: Database, panel: MessagePanel | None = Non
 
     @router.message(Command("ping"))
     @router.message(F.text == "Перевірити бота")
-    async def ping(message: Message) -> None:
+    async def ping(message: Message, *, edit: bool = False) -> None:
         now = datetime.now(UTC).astimezone(config.timezone)
         await respond(
             message,
             f"✅ Бот працює.\nВідповідь сформовано: {now:%d.%m.%Y %H:%M:%S} (Київ).\n\n"
             "Стан графіків і перевірок: /status.",
+            edit=edit,
         )
 
-    async def report(message: Message, offset: int = 0) -> None:
+    async def report(message: Message, offset: int = 0, *, edit: bool = False) -> None:
         now = datetime.now(UTC)
         day = now.astimezone(config.timezone).date() + timedelta(days=offset)
-        await respond(message, day_report(db, day, config, now))
+        await respond(message, day_report(db, day, config, now), edit=edit)
 
     @router.message(Command("today"))
     @router.message(F.text == "Сьогодні")
-    async def today(message: Message) -> None:
-        await report(message)
+    async def today(message: Message, *, edit: bool = False) -> None:
+        await report(message, edit=edit)
 
     @router.message(Command("tomorrow"))
     @router.message(F.text == "Завтра")
-    async def tomorrow(message: Message) -> None:
-        await report(message, 1)
+    async def tomorrow(message: Message, *, edit: bool = False) -> None:
+        await report(message, 1, edit=edit)
 
     @router.message(Command("lift"))
     @router.message(F.text == "Ліфт")
-    async def lift(message: Message) -> None:
+    async def lift(message: Message, *, edit: bool = False) -> None:
         now = datetime.now(UTC)
         reports = []
         for offset in (0, 1):
             day = now.astimezone(config.timezone).date() + timedelta(days=offset)
             reports.append(day_report(db, day, config, now, lift_only=True))
-        await respond(message, "\n\n".join(reports))
+        await respond(message, "\n\n".join(reports), edit=edit)
 
     @router.message(Command("status"))
     @router.message(F.text == "Стан моніторингу")
-    async def status(message: Message) -> None:
+    async def status(message: Message, *, edit: bool = False) -> None:
         def formatted(key: str) -> str:
             value = db.get_meta(key)
             return (
@@ -149,12 +156,12 @@ def create_router(config: Config, db: Database, panel: MessagePanel | None = Non
             "Невизначені доставки не повторюємо автоматично, щоб не створювати дублі.\n"
             "Дати та час публікації кожного графіка: /today, /tomorrow."
         )
-        await respond(message, text)
+        await respond(message, text, edit=edit)
 
     @router.message(Command("help"))
     @router.message(F.text == "Допомога")
-    async def help_command(message: Message) -> None:
-        await respond(message, HELP)
+    async def help_command(message: Message, *, edit: bool = False) -> None:
+        await respond(message, HELP, edit=edit)
 
     actions = {
         "today": today, "tomorrow": tomorrow, "lift": lift,
@@ -165,6 +172,6 @@ def create_router(config: Config, db: Database, panel: MessagePanel | None = Non
     async def navigate(query: CallbackQuery) -> None:
         # Acknowledge the button without adding a message to chat history.
         await query.answer()
-        await actions[query.data.removeprefix("nav:")](query.message)
+        await actions[query.data.removeprefix("nav:")](query.message, edit=True)
 
     return router
